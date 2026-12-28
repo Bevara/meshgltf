@@ -10,6 +10,7 @@
 #include <string.h>
 
 #include "mesh_reader.h"
+#include "gltf_parts.h"
 
 /* atoll is in no solver; the text is terminated */
 static long long to_integer(const char *s)
@@ -28,6 +29,19 @@ static long long to_integer(const char *s)
 /* elements of one accessor: beyond, the file is refused rather than the page
  * brought down */
 #define MAX_COUNT 50000000
+
+static uint32_t gl_type(cgltf_component_type t)
+{
+	switch (t)
+	{
+	case cgltf_component_type_r_8: return 5120;
+	case cgltf_component_type_r_8u: return 5121;
+	case cgltf_component_type_r_16: return 5122;
+	case cgltf_component_type_r_16u: return 5123;
+	case cgltf_component_type_r_32u: return 5125;
+	default: return 5126;
+	}
+}
 
 static const cgltf_accessor *find(const cgltf_attribute *a, cgltf_size n, cgltf_attribute_type type, int index)
 {
@@ -118,7 +132,7 @@ static int picture(Mesh *m, cgltf_data *data, const cgltf_image *image, int *pic
 	if (pictures[i] == -2)
 	{
 		pictures[i] = -1;
-		if (image->buffer_view && image->buffer_view->buffer->data)
+		if (image->buffer_view && cgltf_buffer_view_data(image->buffer_view))
 			err = mesh_add_picture(m, cgltf_buffer_view_data(image->buffer_view), image->buffer_view->size, &pictures[i]);
 		else if (image->uri && strncmp(image->uri, "data:", 5) == 0)
 		{
@@ -239,7 +253,8 @@ static int add_primitive(Mesh *m, cgltf_data *data, const cgltf_node *node, cons
 	unsigned int mat = 0;
 	int err, texcoord = 0, flip = !joints && det3(world) < 0;
 
-	if (prim->has_draco_mesh_compression)
+	/* accessors without data are full of zeros: here they were not decompressed */
+	if (prim->has_draco_mesh_compression && (!pos || !pos->buffer_view))
 		return MESH_ERR_VARIANT;
 	if (!pos || (prim->type >= cgltf_primitive_type_lines && prim->type <= cgltf_primitive_type_line_strip))
 		return MESH_OK;
@@ -403,14 +418,142 @@ static int in_scene(const cgltf_scene *scene, const cgltf_node *node)
 	return 0;
 }
 
-int mesh_read(Mesh *m, const unsigned char *bytes, size_t size)
+/* The parts of the file that another filter decompresses: those of one extension
+ * at a time, nothing when there are none left. */
+static int parts_to_ask(const cgltf_data *data, const unsigned char *bytes, size_t size, GltfOut *out, const char **ext)
 {
+	cgltf_size i, j, k;
+	uint32_t n = 0;
+
+	for (i = 0; i < data->buffer_views_count; i++)
+		n += data->buffer_views[i].has_meshopt_compression && !cgltf_buffer_view_data(&data->buffer_views[i]);
+	if (n)
+	{
+		*ext = GLTF_MESHOPT_EXT;
+		gltf_put_head(out, n, bytes, size);
+		for (i = 0; i < data->buffer_views_count; i++)
+		{
+			const cgltf_buffer_view *v = &data->buffer_views[i];
+			const cgltf_meshopt_compression *c = &v->meshopt_compression;
+			if (!v->has_meshopt_compression || cgltf_buffer_view_data(v))
+				continue;
+			if (!c->buffer->data || c->size > size)
+				return MESH_ERR_BITSTREAM;
+			gltf_put32(out, (uint32_t)i);
+			gltf_put32(out, (uint32_t)c->count);
+			gltf_put32(out, (uint32_t)c->stride);
+			gltf_put32(out, (uint32_t)c->mode - 1);
+			gltf_put32(out, (uint32_t)c->filter);
+			gltf_put32(out, (uint32_t)c->size);
+			gltf_put(out, (const unsigned char *)c->buffer->data + c->offset, c->size);
+		}
+		return out->failed ? MESH_ERR_MEMORY : MESH_OK;
+	}
+
+	for (i = 0; i < data->meshes_count; i++)
+		for (j = 0; j < data->meshes[i].primitives_count; j++)
+		{
+			const cgltf_primitive *p = &data->meshes[i].primitives[j];
+			const cgltf_accessor *pos = find(p->attributes, p->attributes_count, cgltf_attribute_type_position, 0);
+			n += p->has_draco_mesh_compression && pos && !pos->buffer_view;
+		}
+	if (!n)
+		return MESH_OK;
+	*ext = GLTF_DRACO_EXT;
+	gltf_put_head(out, n, bytes, size);
+	for (i = 0; i < data->meshes_count; i++)
+		for (j = 0; j < data->meshes[i].primitives_count; j++)
+		{
+			const cgltf_primitive *p = &data->meshes[i].primitives[j];
+			const cgltf_draco_mesh_compression *c = &p->draco_mesh_compression;
+			const cgltf_accessor *pos = find(p->attributes, p->attributes_count, cgltf_attribute_type_position, 0);
+			const unsigned char *b;
+			uint32_t known = 0;
+			if (!p->has_draco_mesh_compression || !pos || pos->buffer_view)
+				continue;
+			b = cgltf_buffer_view_data(c->buffer_view);
+			if (!b)
+				return MESH_ERR_BITSTREAM;
+			for (k = 0; k < c->attributes_count; k++)
+				known += find(p->attributes, p->attributes_count, c->attributes[k].type, c->attributes[k].index) != NULL;
+			gltf_put32(out, p->indices ? (uint32_t)(p->indices - data->accessors) : GLTF_NONE);
+			gltf_put32(out, p->indices ? gl_type(p->indices->component_type) : 0);
+			gltf_put32(out, known);
+			gltf_put32(out, (uint32_t)c->buffer_view->size);
+			for (k = 0; k < c->attributes_count; k++)
+			{
+				const cgltf_accessor *a = find(p->attributes, p->attributes_count, c->attributes[k].type, c->attributes[k].index);
+				if (!a)
+					continue;
+				/* cgltf takes the ids of Draco for accessors */
+				gltf_put32(out, (uint32_t)(c->attributes[k].data - data->accessors));
+				gltf_put32(out, (uint32_t)(a - data->accessors));
+				gltf_put32(out, gl_type(a->component_type));
+				gltf_put32(out, (uint32_t)cgltf_num_components(a->type));
+			}
+			gltf_put(out, b, c->buffer_view->size);
+		}
+	return out->failed ? MESH_ERR_MEMORY : MESH_OK;
+}
+
+/* Puts the parts that came back decompressed where the file has none. */
+static int attach(cgltf_data *data, GltfIn *in, uint32_t parts, cgltf_buffer_view *views)
+{
+	uint32_t i;
+	for (i = 0; i < parts; i++)
+	{
+		uint32_t kind = gltf_get32(in), index = gltf_get32(in), stride = gltf_get32(in), size = gltf_get32(in);
+		const unsigned char *b = gltf_get(in, size);
+		if (!b)
+			return MESH_ERR_BITSTREAM;
+		if (kind == GLTF_VIEW)
+		{
+			cgltf_buffer_view *v = index < data->buffer_views_count ? &data->buffer_views[index] : NULL;
+			if (!v || v->data || v->size > size)
+				return MESH_ERR_BITSTREAM;
+			v->data = malloc(size ? size : 1);
+			if (!v->data)
+				return MESH_ERR_MEMORY;
+			memcpy(v->data, b, size);
+		}
+		else if (kind == GLTF_ACCESSOR)
+		{
+			cgltf_accessor *a = index < data->accessors_count ? &data->accessors[index] : NULL;
+			if (!a || a->count > size || !stride || a->count * stride > size || cgltf_calc_size(a->type, a->component_type) > stride)
+				return MESH_ERR_BITSTREAM;
+			views[i].data = (void *)b;
+			views[i].size = size;
+			a->buffer_view = &views[i];
+			a->offset = 0;
+			a->stride = stride;
+			a->is_sparse = 0;
+		}
+		else
+			return MESH_ERR_BITSTREAM;
+	}
+	return MESH_OK;
+}
+
+int mesh_read(Mesh *m, const unsigned char *bytes, size_t size, GltfOut *ask, const char **ext)
+{
+	GltfIn in;
+	uint32_t parts = 0;
+	const unsigned char *model;
+	size_t model_size;
+	cgltf_buffer_view *views = NULL;
 	cgltf_options options;
 	cgltf_data *data = NULL;
 	const cgltf_scene *scene;
 	cgltf_size i, k;
 	int *pictures = NULL, err = MESH_OK;
 
+	if (gltf_get_head(&in, bytes, size, &parts, &model, &model_size))
+	{
+		if (parts > (in.size - in.at) / 16)
+			return MESH_ERR_BITSTREAM;
+		bytes = model;
+		size = model_size;
+	}
 	memset(&options, 0, sizeof(options));
 	switch (cgltf_parse(&options, bytes, size, &data))
 	{
@@ -419,10 +562,6 @@ int mesh_read(Mesh *m, const unsigned char *bytes, size_t size)
 	case cgltf_result_legacy_gltf: return MESH_ERR_VARIANT;
 	default: return MESH_ERR_BITSTREAM;
 	}
-	for (i = 0; i < data->extensions_required_count; i++)
-		if (strcmp(data->extensions_required[i], "KHR_draco_mesh_compression") == 0
-		    || strstr(data->extensions_required[i], "meshopt_compression"))
-			err = MESH_ERR_VARIANT;
 	for (i = 0; i < data->buffers_count && err == MESH_OK; i++)
 	{
 		cgltf_buffer *b = &data->buffers[i];
@@ -432,7 +571,12 @@ int mesh_read(Mesh *m, const unsigned char *bytes, size_t size)
 			if (i == 0 && data->bin && data->bin_size >= b->size)
 				b->data = (void *)data->bin;
 			else
-				err = MESH_ERR_BITSTREAM;
+			{
+				/* the buffer of the parts once decompressed has no data */
+				for (k = 0; k < data->buffer_views_count; k++)
+					if (data->buffer_views[k].buffer == b && !data->buffer_views[k].has_meshopt_compression)
+						err = MESH_ERR_BITSTREAM;
+			}
 		}
 		else if (strncmp(b->uri, "data:", 5) != 0)
 			err = MESH_ERR_EXTERNAL;
@@ -446,6 +590,20 @@ int mesh_read(Mesh *m, const unsigned char *bytes, size_t size)
 	 * ancestors */
 	if (err == MESH_OK && cgltf_validate(data) != cgltf_result_success)
 		err = MESH_ERR_BITSTREAM;
+	if (err == MESH_OK && parts)
+	{
+		views = calloc(parts, sizeof(*views));
+		err = views ? attach(data, &in, parts, views) : MESH_ERR_MEMORY;
+	}
+	if (err == MESH_OK)
+		err = parts_to_ask(data, bytes, size, ask, ext);
+	if (err == MESH_OK && *ext)
+	{
+		/* twice the same question would never end */
+		cgltf_free(data);
+		free(views);
+		return parts ? MESH_ERR_VARIANT : MESH_OK;
+	}
 	if (err == MESH_OK)
 	{
 		pictures = malloc((data->images_count + 1) * sizeof(int));
@@ -470,6 +628,7 @@ int mesh_read(Mesh *m, const unsigned char *bytes, size_t size)
 	}
 	free(pictures);
 	cgltf_free(data);
+	free(views);
 	if (err == MESH_OK && !m->nv)
 		err = MESH_ERR_EMPTY;
 	return err;

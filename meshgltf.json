@@ -1,11 +1,11 @@
 {
     "name": "meshgltf",
-    "version": "1.0.0",
+    "version": "1.1.0",
     "description": "glTF 2.0 reader for 3D models",
     "filters": [
         "gltfdmx"
     ],
-    "help": "This filter reads glTF 2.0 models (GLB, or glTF with its data inside) and passes them on to mesh3d, which draws them as a picture or as an interactive scene.",
+    "help": "This filter reads glTF 2.0 models (GLB, or glTF with its data inside) and passes them on to mesh3d, which draws them as a picture or as an interactive scene. Geometry compressed with Draco or meshopt goes through meshdraco or meshopt.",
     "support": [
         "image"
     ],
@@ -25,28 +25,7 @@
     "dependencies": {
         "bevara:mesh3d": "^1.7.0"
     },
-    "using": [
-        "mm_solver_minimal_1.0.1",
-        "mm_solver_minimal_1.0.8",
-        "mm_solver_minimal_1.0.9",
-        "mm_solver_minimal_1.0.10",
-        "mm_solver_1.0.1",
-        "mm_solver_1.0.2",
-        "mm_solver_1.0.3",
-        "mm_solver_1.0.4",
-        "mm_solver_1.0.5",
-        "mm_solver_1.0.6",
-        "mm_solver_1.0.7",
-        "mm_solver_1.0.8",
-        "mm_solver_1.0.9",
-        "mm_solver_1.0.10",
-        "mm_solver_1.0.11",
-        "mm_solver_1.0.14",
-        "mm_solver_1.0.15",
-        "mm_solver_1.0.17",
-        "mm_solver_1.0.18",
-        "mm_solver_1.0.20"
-    ],
+    "using": ["mm_solver_minimal_1.0.1", "mm_solver_minimal_1.0.8", "mm_solver_minimal_1.0.9", "mm_solver_minimal_1.0.10", "mm_solver_1.0.1", "mm_solver_1.0.2", "mm_solver_1.0.3", "mm_solver_1.0.4", "mm_solver_1.0.5", "mm_solver_1.0.6", "mm_solver_1.0.7", "mm_solver_1.0.8", "mm_solver_1.0.9", "mm_solver_1.0.10", "mm_solver_1.0.11", "mm_solver_1.0.14", "mm_solver_1.0.15", "mm_solver_1.0.17", "mm_solver_1.0.18", "mm_solver_1.0.19", "mm_solver_1.0.20"],
     "patents": {
         "status": "royalty-free",
         "note": "glTF 2.0 (Khronos, ISO/IEC 12113), royalty-free",

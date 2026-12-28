@@ -7,7 +7,7 @@ in memory, without a file format between them; see
 
 | Read | Not read |
 |---|---|
-| GLB, or glTF with its data inside; materials, JPEG and PNG textures, skins and morph targets at rest | data in other files, Draco and meshopt compression, animations |
+| GLB, or glTF with its data inside; materials, JPEG and PNG textures, skins and morph targets at rest; with [meshdraco](https://github.com/Bevara/meshdraco) or [meshopt](https://github.com/Bevara/meshopt) named too, geometry compressed with Draco or meshopt | data in other files, animations |
 
 ## Requirements
 

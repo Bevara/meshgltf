@@ -18,7 +18,25 @@ typedef struct
 {
 	GF_FilterPid *ipid, *opid;
 	Bool done;
+	/* what is to be sent once the output is connected */
+	Bool ready;
+	Mesh mesh;
+	GltfOut ask;
+	const char *ext;
 } GF_MeshDmxCtx;
+
+/* The drawing filter for a model, the one that decompresses it otherwise. */
+static GF_Err output_pid(GF_Filter *filter, GF_MeshDmxCtx *ctx, const char *ext)
+{
+	if (!ctx->opid)
+		ctx->opid = gf_filter_pid_new(filter);
+	if (!ctx->opid)
+		return GF_OUT_OF_MEM;
+	gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_STREAM_TYPE, &PROP_UINT(GF_STREAM_FILE));
+	gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_FILE_EXT, &PROP_STRING(ext ? ext : MESH_STREAM_EXT));
+	gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_MIME, ext ? NULL : &PROP_STRING(MESH_STREAM_MIME));
+	return GF_OK;
+}
 
 static GF_Err gltfdmx_configure_pid(GF_Filter *filter, GF_FilterPid *pid, Bool is_remove)
 {
@@ -40,11 +58,7 @@ static GF_Err gltfdmx_configure_pid(GF_Filter *filter, GF_FilterPid *pid, Bool i
 	ctx->ipid = pid;
 	gf_filter_pid_set_framing_mode(pid, GF_TRUE);
 
-	if (!ctx->opid)
-		ctx->opid = gf_filter_pid_new(filter);
-	gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_STREAM_TYPE, &PROP_UINT(GF_STREAM_FILE));
-	gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_FILE_EXT, &PROP_STRING(MESH_STREAM_EXT));
-	gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_MIME, &PROP_STRING(MESH_STREAM_MIME));
+	/* what comes out depends on the model: see output_pid() */
 	return GF_OK;
 }
 
@@ -97,17 +111,50 @@ static GF_Err send_mesh(GF_MeshDmxCtx *ctx, Mesh *m)
 	return e;
 }
 
+static GF_Err send_parts(GF_MeshDmxCtx *ctx)
+{
+	GltfOut *ask = &ctx->ask;
+	GF_FilterPacket *dst = gf_filter_pck_new_shared(ctx->opid, ask->data, (u32)ask->size, free_chunk);
+	if (!dst)
+		return GF_OUT_OF_MEM;
+	ask->data = NULL;
+	gf_filter_pck_set_framing(dst, GF_TRUE, GF_TRUE);
+	gf_filter_pck_set_sap(dst, GF_FILTER_SAP_1);
+	return gf_filter_pck_send(dst);
+}
+
+static void release(GF_MeshDmxCtx *ctx)
+{
+	mesh_release(&ctx->mesh);
+	memset(&ctx->mesh, 0, sizeof(ctx->mesh));
+	free(ctx->ask.data);
+	memset(&ctx->ask, 0, sizeof(ctx->ask));
+}
+
+static void gltfdmx_finalize(GF_Filter *filter)
+{
+	release((GF_MeshDmxCtx *)gf_filter_get_udta(filter));
+}
+
 static GF_Err gltfdmx_process(GF_Filter *filter)
 {
 	GF_FilterPacket *pck;
 	const u8 *data;
 	const char *why;
 	u32 size;
-	Mesh m;
 	int res;
 	GF_Err e;
 	GF_MeshDmxCtx *ctx = (GF_MeshDmxCtx *)gf_filter_get_udta(filter);
 
+	if (ctx->ready)
+	{
+		/* a session does not call a filter whose output is being connected */
+		ctx->ready = GF_FALSE;
+		e = ctx->ext ? send_parts(ctx) : send_mesh(ctx, &ctx->mesh);
+		release(ctx);
+		gf_filter_pid_set_eos(ctx->opid);
+		return e ? e : GF_EOS;
+	}
 	if (ctx->done)
 		return GF_EOS;
 	pck = gf_filter_pid_get_packet(ctx->ipid);
@@ -115,7 +162,8 @@ static GF_Err gltfdmx_process(GF_Filter *filter)
 	{
 		if (gf_filter_pid_is_eos(ctx->ipid))
 		{
-			gf_filter_pid_set_eos(ctx->opid);
+			if (ctx->opid)
+				gf_filter_pid_set_eos(ctx->opid);
 			return GF_EOS;
 		}
 		return GF_OK;
@@ -128,24 +176,28 @@ static GF_Err gltfdmx_process(GF_Filter *filter)
 	}
 
 	ctx->done = GF_TRUE;
-	res = mesh_init(&m);
+	res = mesh_init(&ctx->mesh);
 	if (res == MESH_OK)
-		res = mesh_read(&m, data, size);
+		res = mesh_read(&ctx->mesh, data, size, &ctx->ask, &ctx->ext);
 	gf_filter_pid_drop_packet(ctx->ipid);
 	if (res == MESH_OK)
 	{
-		e = send_mesh(ctx, &m);
-		mesh_release(&m);
-		gf_filter_pid_set_eos(ctx->opid);
-		return e ? e : GF_EOS;
+		e = output_pid(filter, ctx, ctx->ext);
+		if (e)
+			return e;
+		ctx->ready = GF_TRUE;
+		gf_filter_post_process_task(filter);
+		return GF_OK;
 	}
-	mesh_release(&m);
+	release(ctx);
 	why = res == MESH_ERR_MEMORY ? "Not enough memory" :
 	      res == MESH_ERR_VARIANT ? "Unsupported variant of this format" :
 	      res == MESH_ERR_EXTERNAL ? "The data of this model are in other files" :
 	      res == MESH_ERR_EMPTY ? "Nothing to draw in this file" : "Truncated or malformed file";
 	GF_LOG(GF_LOG_ERROR, GF_LOG_CONTAINER, ("[GltfDmx] %s\n", why));
-	gf_filter_pid_set_eos(ctx->opid);
+	if (ctx->opid)
+		gf_filter_pid_set_eos(ctx->opid);
+	gf_filter_setup_failure(filter, GF_NOT_SUPPORTED);
 	return res == MESH_ERR_MEMORY ? GF_OUT_OF_MEM :
 	       res == MESH_ERR_VARIANT || res == MESH_ERR_EXTERNAL ? GF_NOT_SUPPORTED : GF_NON_COMPLIANT_BITSTREAM;
 }
@@ -155,7 +207,7 @@ static GF_Err gltfdmx_process(GF_Filter *filter)
 static const GF_FilterCapability GltfDmxCaps[] =
 	{
 		CAP_UINT(GF_CAPS_INPUT, GF_PROP_PID_STREAM_TYPE, GF_STREAM_FILE),
-		CAP_STRING(GF_CAPS_INPUT, GF_PROP_PID_FILE_EXT, "glb|gltf"),
+		CAP_STRING(GF_CAPS_INPUT, GF_PROP_PID_FILE_EXT, "glb|gltf|" GLTF_PARTS_EXT),
 		CAP_UINT(GF_CAPS_OUTPUT, GF_PROP_PID_STREAM_TYPE, GF_STREAM_FILE),
 };
 
@@ -169,6 +221,7 @@ GF_FilterRegister GltfDmxRegister = {
 	.configure_pid = gltfdmx_configure_pid,
 	.process = gltfdmx_process,
 	.process_event = gltfdmx_process_event,
+	.finalize = gltfdmx_finalize,
 };
 
 const GF_FilterRegister *EMSCRIPTEN_KEEPALIVE gltfdmx_register(GF_FilterSession *session)
